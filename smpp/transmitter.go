@@ -81,6 +81,7 @@ func (t *Transmitter) Bind() <-chan ConnStatus {
 		TLS:                t.TLS,
 		Status:             make(chan ConnStatus, 1),
 		BindFunc:           t.bindFunc,
+		HandlePDU:          func(inbox <-chan pdu.Body) { t.handlePDU(inbox, nil) },
 		EnquireLink:        t.EnquireLink,
 		EnquireLinkTimeout: t.EnquireLinkTimeout,
 		RespTimeout:        t.RespTimeout,
@@ -108,16 +109,15 @@ func (t *Transmitter) bindFunc(c Conn) error {
 		return fmt.Errorf("unexpected response for BindTransmitter: %s",
 			resp.Header().ID)
 	}
-	go t.handlePDU(nil)
 	return nil
 }
 
 // handlePDU dispatches incoming PDUs to in-flight requesters. The
 // HandlerFunc f is only set on a Transceiver, where unsolicited PDUs
 // (e.g. deliver_sm) need to be handed to the user.
-func (t *Transmitter) handlePDU(f HandlerFunc) {
+func (t *Transmitter) handlePDU(inbox <-chan pdu.Body, f HandlerFunc) {
 	for {
-		p, err := t.cl.Read()
+		p, err := t.cl.read(inbox)
 		if err != nil || p == nil {
 			break
 		}
@@ -126,7 +126,10 @@ func (t *Transmitter) handlePDU(f HandlerFunc) {
 		rc := t.tx.inflight[key]
 		t.tx.Unlock()
 		if rc != nil {
-			rc <- &tx{PDU: p}
+			select {
+			case rc <- &tx{PDU: p}:
+			default:
+			}
 		} else if f != nil {
 			f(p)
 		}
@@ -139,7 +142,11 @@ func (t *Transmitter) handlePDU(f HandlerFunc) {
 	}
 	t.tx.Lock()
 	for _, rc := range t.tx.inflight {
-		rc <- &tx{Err: ErrNotConnected}
+		// Keep a response that the caller has not read yet.
+		select {
+		case rc <- &tx{Err: ErrNotConnected}:
+		default:
+		}
 	}
 	t.tx.Unlock()
 }

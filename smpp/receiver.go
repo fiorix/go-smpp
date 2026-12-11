@@ -85,6 +85,7 @@ func (r *Receiver) Bind() <-chan ConnStatus {
 		EnquireLinkTimeout: r.EnquireLinkTimeout,
 		Status:             make(chan ConnStatus, 1),
 		BindFunc:           r.bindFunc,
+		HandlePDU:          r.handlePDU,
 		BindInterval:       r.BindInterval,
 	}
 	r.cl.client = c
@@ -132,11 +133,6 @@ func (r *Receiver) bindFunc(c Conn) error {
 		r.mg.Unlock()
 	}
 
-	// Always start handlePDU so the inbox channel is drained even when
-	// the user has not configured a Handler. Otherwise the unbuffered
-	// inbox blocks the client read loop on the first inbound PDU.
-	go r.handlePDU()
-
 	return nil
 }
 
@@ -149,11 +145,11 @@ func idInList(id pdu.ID, list []pdu.ID) bool {
 	return false
 }
 
-func (r *Receiver) handlePDU() {
+func (r *Receiver) handlePDU(inbox <-chan pdu.Body) {
 	autoRespondDeliver := !idInList(pdu.DeliverSMID, r.SkipAutoRespondIDs)
 
 	for {
-		p, err := r.cl.Read()
+		p, err := r.cl.read(inbox)
 		if err != nil || p == nil {
 			break
 		}

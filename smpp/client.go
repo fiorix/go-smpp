@@ -86,6 +86,7 @@ type client struct {
 	TLS                *tls.Config
 	Status             chan ConnStatus
 	BindFunc           func(c Conn) error
+	HandlePDU          func(inbox <-chan pdu.Body)
 	EnquireLink        time.Duration
 	EnquireLinkTimeout time.Duration
 	RespTimeout        time.Duration
@@ -93,11 +94,11 @@ type client struct {
 	WindowSize         uint
 	RateLimiter        RateLimiter
 
-	inbox chan pdu.Body
-	conn  *connSwitch
-	stop  chan struct{}
-	once  sync.Once
-	lmctx context.Context
+	unbindResp chan struct{}
+	conn       *connSwitch
+	stop       chan struct{}
+	once       sync.Once
+	lmctx      context.Context
 	// Time of the last received enquire_link_resp, used to detect a
 	// dead connection. Guarded by eliMtx.
 	eliTime time.Time
@@ -107,6 +108,7 @@ type client struct {
 func (c *client) init() {
 	c.conn = &connSwitch{}
 	c.stop = make(chan struct{})
+	c.unbindResp = make(chan struct{}, 1)
 	if c.RateLimiter != nil {
 		c.lmctx = context.Background()
 	}
@@ -126,7 +128,8 @@ func (c *client) Bind() {
 	const maxdelay = 120.0
 	for !c.closed() {
 		eli := make(chan struct{})
-		c.inbox = make(chan pdu.Body)
+		inbox := make(chan pdu.Body)
+		var handlerDone chan struct{}
 		conn, err := Dial(c.Addr, c.TLS)
 		if err != nil {
 			c.notify(&connStatus{
@@ -139,6 +142,13 @@ func (c *client) Bind() {
 		if err = c.BindFunc(c.conn); err != nil {
 			c.notify(&connStatus{s: BindFailed, err: err})
 			goto retry
+		}
+		if c.HandlePDU != nil {
+			handlerDone = make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				c.HandlePDU(inbox)
+			}()
 		}
 		go c.enquireLink(eli)
 		c.notify(&connStatus{s: Connected})
@@ -168,14 +178,34 @@ func (c *client) Bind() {
 				c.conn.Write(pdu.NewUnbindRespSeq(p.Header().Seq))
 				c.notify(&connStatus{s: Disconnected})
 				c.conn.Close()
+			case pdu.UnbindRespID:
+				if c.closed() {
+					select {
+					case c.unbindResp <- struct{}{}:
+					default:
+					}
+					continue
+				}
+				fallthrough
 			default:
-				c.inbox <- p
+				select {
+				case inbox <- p:
+				case <-c.stop:
+				}
 			}
 		}
 	retry:
 		close(eli)
 		c.conn.Close()
-		close(c.inbox)
+		close(inbox)
+		// Let this session finish handling its PDUs and pending
+		// requests before opening a replacement connection.
+		if handlerDone != nil {
+			select {
+			case <-handlerDone:
+			case <-c.stop:
+			}
+		}
 		delayDuration := c.BindInterval
 		if delayDuration == 0 {
 			delay = math.Min(delay*math.E, maxdelay)
@@ -227,14 +257,16 @@ func (c *client) notify(ev ConnStatus) {
 	}
 }
 
-// Read reads PDU binary data off the wire and returns it.
-func (c *client) Read() (pdu.Body, error) {
+// read returns a PDU from the handler's own session.
+func (c *client) read(inbox <-chan pdu.Body) (pdu.Body, error) {
 	select {
-	case pdu := <-c.inbox:
-		return pdu, nil
+	case pdu, ok := <-inbox:
+		if ok {
+			return pdu, nil
+		}
 	case <-c.stop:
-		return nil, io.EOF
 	}
+	return nil, io.EOF
 }
 
 // Write serializes the given PDU and writes to the connection.
@@ -251,7 +283,7 @@ func (c *client) Close() error {
 		close(c.stop)
 		if err := c.conn.Write(pdu.NewUnbind()); err == nil {
 			select {
-			case <-c.inbox: // TODO: validate UnbindResp
+			case <-c.unbindResp:
 			case <-time.After(time.Second):
 			}
 		}

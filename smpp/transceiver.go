@@ -50,6 +50,7 @@ func (t *Transceiver) Bind() <-chan ConnStatus {
 		TLS:                t.TLS,
 		Status:             make(chan ConnStatus, 1),
 		BindFunc:           t.bindFunc,
+		HandlePDU:          func(inbox <-chan pdu.Body) { t.handlePDU(inbox, t.Handler) },
 		EnquireLink:        t.EnquireLink,
 		EnquireLinkTimeout: t.EnquireLinkTimeout,
 		RespTimeout:        t.RespTimeout,
@@ -77,6 +78,5 @@ func (t *Transceiver) bindFunc(c Conn) error {
 		return fmt.Errorf("unexpected response for BindTransceiver: %s",
 			resp.Header().ID)
 	}
-	go t.handlePDU(t.Handler)
 	return nil
 }
