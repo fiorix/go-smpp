@@ -35,7 +35,7 @@ type Receiver struct {
 	// State used to merge multi-part incoming messages. Populated only
 	// when MergeInterval > 0 and an incoming PDU carries a UDH.
 	mg struct {
-		mergeHolders map[int]*MergeHolder
+		mergeHolders map[mergeKey]*MergeHolder
 		sync.Mutex
 	}
 
@@ -99,7 +99,7 @@ func (r *Receiver) Bind() <-chan ConnStatus {
 			r.MergeCleanupInterval = 1 * time.Second
 		}
 		r.mg.Lock()
-		r.mg.mergeHolders = make(map[int]*MergeHolder)
+		r.mg.mergeHolders = make(map[mergeKey]*MergeHolder)
 		r.mg.Unlock()
 		go r.mergeCleaner()
 	}
@@ -128,7 +128,7 @@ func (r *Receiver) bindFunc(c Conn) error {
 	// and older IDs are no longer valid
 	if r.MergeInterval > 0 {
 		r.mg.Lock()
-		r.mg.mergeHolders = make(map[int]*MergeHolder)
+		r.mg.mergeHolders = make(map[mergeKey]*MergeHolder)
 		r.mg.Unlock()
 	}
 
@@ -172,7 +172,7 @@ func (r *Receiver) handlePDU() {
 			continue
 		}
 
-		merged, ready := r.tryMerge(sm.Data)
+		merged, ready := r.tryMerge(p.Fields(), sm.Data)
 		if !ready {
 			continue
 		}
@@ -198,22 +198,51 @@ func hasUDHI(p pdu.Body) bool {
 	return esm.Data&0x40 != 0
 }
 
+// mergeKey identifies a concatenated message. The reference number is chosen
+// by the sender, so it only identifies a message together with the source
+// address (3GPP TS 23.040 section 9.2.3.24.1). The destination address and the
+// number of parts keep apart messages of one sender that reuse a reference
+// number.
+type mergeKey struct {
+	source, dest string
+	ref, parts   int
+}
+
+func newMergeKey(f pdufield.Map, ref, parts int) mergeKey {
+	addr := func(ton, npi, a pdufield.Name) string {
+		s := ""
+		for _, n := range []pdufield.Name{ton, npi, a} {
+			if v, ok := f[n]; ok {
+				s += v.String() + "/"
+			}
+		}
+		return s
+	}
+	return mergeKey{
+		source: addr(pdufield.SourceAddrTON, pdufield.SourceAddrNPI, pdufield.SourceAddr),
+		dest:   addr(pdufield.DestAddrTON, pdufield.DestAddrNPI, pdufield.DestinationAddr),
+		ref:    ref,
+		parts:  parts,
+	}
+}
+
 // tryMerge accumulates a single concatenated-SMS part and returns the
 // reassembled payload once every part has arrived. It supports both the
 // 8-bit (IEI 0x00) and 16-bit (IEI 0x08) reference forms of UDH per
 // 3GPP TS 23.040 §9.2.3.24. body is the entire short_message field,
 // including the leading UDH length byte.
-func (r *Receiver) tryMerge(body []byte) ([]byte, bool) {
+func (r *Receiver) tryMerge(f pdufield.Map, body []byte) ([]byte, bool) {
 	msgID, partsCount, partID, payload, ok := parseConcatUDH(body)
 	if !ok {
 		return nil, false
 	}
 
 	r.mg.Lock()
-	mh, exists := r.mg.mergeHolders[msgID]
+	key := newMergeKey(f, msgID, partsCount)
+	mh, exists := r.mg.mergeHolders[key]
 	if !exists {
 		mh = &MergeHolder{MessageID: msgID, PartsCount: partsCount}
-		r.mg.mergeHolders[msgID] = mh
+		r.mg.mergeHolders[key] = mh
 	}
 	mh.MessageParts = append(mh.MessageParts, &MessagePart{
 		PartID: partID,
@@ -225,7 +254,7 @@ func (r *Receiver) tryMerge(body []byte) ([]byte, bool) {
 		return nil, false
 	}
 	parts := mh.MessageParts
-	delete(r.mg.mergeHolders, msgID)
+	delete(r.mg.mergeHolders, key)
 	r.mg.Unlock()
 
 	ordered := make([]*bytes.Buffer, partsCount)
@@ -296,9 +325,9 @@ func (r *Receiver) mergeCleaner() {
 		select {
 		case <-ticker.C:
 			r.mg.Lock()
-			for _, mHolder := range r.mg.mergeHolders {
+			for key, mHolder := range r.mg.mergeHolders {
 				if time.Since(mHolder.LastWriteTime) > r.MergeInterval {
-					delete(r.mg.mergeHolders, mHolder.MessageID)
+					delete(r.mg.mergeHolders, key)
 				}
 			}
 			r.mg.Unlock()

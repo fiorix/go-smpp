@@ -5,6 +5,7 @@
 package smpp
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -169,5 +170,203 @@ func TestReceiverNonUDHIPDUNotMerged(t *testing.T) {
 	body := got.Fields()[pdufield.ShortMessage].Bytes()
 	if string(body) != "plain" {
 		t.Fatalf("non-UDHI body: want %q, have %q", "plain", string(body))
+	}
+}
+
+// mergePart is one part of a concatenated message with an 8-bit reference.
+type mergePart struct {
+	src, dst        string
+	ref, total, seq byte
+	text            string
+}
+
+func (mp mergePart) pdu() pdu.Body {
+	p := concat8Part(mp.ref, mp.total, mp.seq, mp.text)
+	p.Fields().Set(pdufield.SourceAddr, mp.src)
+	p.Fields().Set(pdufield.DestinationAddr, mp.dst)
+	return p
+}
+
+// mergedMessage is what the Handler gets for a reassembled message.
+type mergedMessage struct {
+	src, dst, body string
+}
+
+// sendParts sends parts followed by a plain message, and returns everything
+// the Handler got before that message. PDUs are handled in order, so all parts
+// have been processed by the time it returns.
+func sendParts(t *testing.T, s *smpptest.Server, rc <-chan pdu.Body, parts ...mergePart) []mergedMessage {
+	t.Helper()
+	const end = "end of parts"
+	for _, mp := range parts {
+		s.BroadcastMessage(mp.pdu())
+	}
+	p := pdu.NewDeliverSM()
+	p.Fields().Set(pdufield.ShortMessage, []byte(end))
+	s.BroadcastMessage(p)
+
+	var got []mergedMessage
+	for {
+		f := waitForPDU(t, rc).Fields()
+		m := mergedMessage{
+			src:  f[pdufield.SourceAddr].String(),
+			dst:  f[pdufield.DestinationAddr].String(),
+			body: string(f[pdufield.ShortMessage].Bytes()),
+		}
+		if m.body == end {
+			return got
+		}
+		got = append(got, m)
+	}
+}
+
+func TestReceiverMergeSharedReference(t *testing.T) {
+	tests := []struct {
+		name  string
+		parts []mergePart
+		want  []mergedMessage
+		held  int // Incomplete messages left after all parts.
+	}{
+		{
+			name: "last part of another sender arrives first",
+			parts: []mergePart{
+				{"1002", "4000", 9, 2, 2, "other"},
+				{"1001", "4000", 9, 2, 1, "hello "},
+				{"1001", "4000", 9, 2, 2, "world"},
+			},
+			want: []mergedMessage{{"1001", "4000", "hello world"}},
+			held: 1,
+		},
+		{
+			name: "last part of another sender arrives in between",
+			parts: []mergePart{
+				{"1001", "4000", 9, 2, 1, "hello "},
+				{"1002", "4000", 9, 2, 2, "other"},
+				{"1001", "4000", 9, 2, 2, "world"},
+			},
+			want: []mergedMessage{{"1001", "4000", "hello world"}},
+			held: 1,
+		},
+		{
+			name: "missing part is not taken from another sender",
+			parts: []mergePart{
+				{"1002", "4000", 9, 2, 1, "other "},
+				{"1001", "4000", 9, 2, 2, "world"},
+			},
+			held: 2,
+		},
+		{
+			name: "interleaved senders",
+			parts: []mergePart{
+				{"1001", "4000", 9, 2, 1, "hello "},
+				{"1002", "4000", 9, 2, 1, "good "},
+				{"1001", "4000", 9, 2, 2, "world"},
+				{"1002", "4000", 9, 2, 2, "morning"},
+			},
+			want: []mergedMessage{
+				{"1001", "4000", "hello world"},
+				{"1002", "4000", "good morning"},
+			},
+		},
+		{
+			name: "interleaved destinations",
+			parts: []mergePart{
+				{"1001", "4000", 9, 2, 1, "hello "},
+				{"1001", "5000", 9, 2, 1, "good "},
+				{"1001", "4000", 9, 2, 2, "world"},
+				{"1001", "5000", 9, 2, 2, "morning"},
+			},
+			want: []mergedMessage{
+				{"1001", "4000", "hello world"},
+				{"1001", "5000", "good morning"},
+			},
+		},
+		{
+			name: "different number of parts",
+			parts: []mergePart{
+				{"1001", "4000", 9, 2, 1, "hello "},
+				{"1001", "4000", 9, 3, 1, "a"},
+				{"1001", "4000", 9, 3, 2, "b"},
+				{"1001", "4000", 9, 3, 3, "c"},
+				{"1001", "4000", 9, 2, 2, "world"},
+			},
+			want: []mergedMessage{
+				{"1001", "4000", "abc"},
+				{"1001", "4000", "hello world"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, r, rc := newMergingReceiver(t, time.Minute, time.Second)
+			defer r.Close()
+			defer s.Close()
+
+			got := sendParts(t, s, rc, tt.parts...)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("merged messages: want %q, have %q", tt.want, got)
+			}
+			if n := r.mergeHoldersLen(); n != tt.held {
+				t.Errorf("incomplete messages: want %d, have %d", tt.held, n)
+			}
+		})
+	}
+}
+
+func TestReceiverMergeSourceTON(t *testing.T) {
+	s, r, rc := newMergingReceiver(t, time.Minute, time.Second)
+	defer r.Close()
+	defer s.Close()
+
+	// An alphanumeric sender can spell out the digits of a phone number.
+	other := mergePart{"1001", "4000", 9, 2, 1, "other "}.pdu()
+	other.Fields().Set(pdufield.SourceAddrTON, uint8(5))
+	s.BroadcastMessage(other)
+
+	got := sendParts(t, s, rc,
+		mergePart{"1001", "4000", 9, 2, 1, "hello "},
+		mergePart{"1001", "4000", 9, 2, 2, "world"},
+	)
+	want := []mergedMessage{{"1001", "4000", "hello world"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("merged messages: want %q, have %q", want, got)
+	}
+}
+
+func TestReceiverMergeCleanerSharedReference(t *testing.T) {
+	s, r, rc := newMergingReceiver(t, time.Minute, 10*time.Millisecond)
+	defer r.Close()
+	defer s.Close()
+
+	sendParts(t, s, rc,
+		mergePart{"1001", "4000", 9, 2, 1, "hello "},
+		mergePart{"1002", "4000", 9, 2, 1, "expired"},
+		mergePart{"1003", "4000", 9, 2, 1, "expired"},
+	)
+	if n := r.mergeHoldersLen(); n != 3 {
+		t.Fatalf("incomplete messages: want 3, have %d", n)
+	}
+
+	r.mg.Lock()
+	for _, mh := range r.mg.mergeHolders {
+		if mh.MessageParts[0].Data.String() == "expired" {
+			mh.LastWriteTime = time.Now().Add(-2 * r.MergeInterval)
+		}
+	}
+	r.mg.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for r.mergeHoldersLen() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("mergeCleaner did not evict expired entries; map size = %d", r.mergeHoldersLen())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	got := sendParts(t, s, rc, mergePart{"1001", "4000", 9, 2, 2, "world"})
+	want := []mergedMessage{{"1001", "4000", "hello world"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("merged messages: want %q, have %q", want, got)
 	}
 }
