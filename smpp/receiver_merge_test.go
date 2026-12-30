@@ -334,6 +334,52 @@ func TestReceiverMergeSourceTON(t *testing.T) {
 	}
 }
 
+func TestReceiverMergeInvalidPartNumber(t *testing.T) {
+	tests := []struct {
+		name       string
+		total, seq byte
+	}{
+		{"zero parts", 0, 1},
+		{"part number zero", 2, 0},
+		{"part number above number of parts", 2, 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			s, r, rc := newMergingReceiver(t, time.Minute, time.Second)
+			defer r.Close()
+			defer s.Close()
+
+			invalid := mergePart{"1001", "4000", 9, tt.total, tt.seq, "invalid"}
+			got := sendParts(t, s, rc,
+				invalid,
+				mergePart{"1001", "4000", 9, 2, 1, "hello "},
+				mergePart{"1001", "4000", 9, 2, 2, "world"},
+				invalid,
+			)
+			want := []mergedMessage{{"1001", "4000", "hello world"}}
+			if !slices.Equal(got, want) {
+				t.Errorf("merged messages: want %q, have %q", want, got)
+			}
+			if n := r.mergeHoldersLen(); n != 0 {
+				t.Errorf("incomplete messages: want 0, have %d", n)
+			}
+		})
+	}
+}
+
+func TestReceiverMergeInvalidPartNumber16Bit(t *testing.T) {
+	s, r, rc := newMergingReceiver(t, time.Minute, time.Second)
+	defer r.Close()
+	defer s.Close()
+
+	s.BroadcastMessage(concat16Part(0x12, 0x34, 0, 1, "invalid"))
+	sendParts(t, s, rc)
+	if n := r.mergeHoldersLen(); n != 0 {
+		t.Fatalf("incomplete messages: want 0, have %d", n)
+	}
+}
+
 func TestReceiverMergeCleanerSharedReference(t *testing.T) {
 	s, r, rc := newMergingReceiver(t, time.Minute, 10*time.Millisecond)
 	defer r.Close()

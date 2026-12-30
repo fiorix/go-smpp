@@ -259,9 +259,6 @@ func (r *Receiver) tryMerge(f pdufield.Map, body []byte) ([]byte, bool) {
 
 	ordered := make([]*bytes.Buffer, partsCount)
 	for _, mp := range parts {
-		if mp.PartID < 1 || mp.PartID > partsCount {
-			return nil, false
-		}
 		ordered[mp.PartID-1] = mp.Data
 	}
 	var buf bytes.Buffer
@@ -277,6 +274,10 @@ func (r *Receiver) tryMerge(f pdufield.Map, body []byte) ([]byte, bool) {
 // parseConcatUDH walks the IE list at the head of body looking for a
 // concatenation IE (8- or 16-bit reference). The returned payload is
 // body with the entire UDH (length byte + IEs) stripped.
+//
+// An IE whose part number is not between 1 and the number of parts is ignored,
+// as 3GPP TS 23.040 section 9.2.3.24.1 requires. A message of zero parts would
+// otherwise never complete, and hold every part sent for it.
 func parseConcatUDH(body []byte) (msgID, partsCount, partID int, payload []byte, ok bool) {
 	if len(body) < 1 {
 		return 0, 0, 0, nil, false
@@ -294,15 +295,14 @@ func parseConcatUDH(body []byte) (msgID, partsCount, partID int, payload []byte,
 			return 0, 0, 0, nil, false
 		}
 		ie := head[i+2 : i+2+ielen]
-		switch iei {
-		case 0x00: // concatenated SMS, 8-bit reference
-			if ielen == 3 {
-				return int(ie[0]), int(ie[1]), int(ie[2]), payload, true
-			}
-		case 0x08: // concatenated SMS, 16-bit reference
-			if ielen == 4 {
-				return int(ie[0])<<8 | int(ie[1]), int(ie[2]), int(ie[3]), payload, true
-			}
+		switch {
+		case iei == 0x00 && ielen == 3: // concatenated SMS, 8-bit reference
+			msgID, partsCount, partID = int(ie[0]), int(ie[1]), int(ie[2])
+		case iei == 0x08 && ielen == 4: // concatenated SMS, 16-bit reference
+			msgID, partsCount, partID = int(ie[0])<<8|int(ie[1]), int(ie[2]), int(ie[3])
+		}
+		if partID >= 1 && partID <= partsCount {
+			return msgID, partsCount, partID, payload, true
 		}
 		i += 2 + ielen
 	}
